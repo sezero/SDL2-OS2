@@ -486,6 +486,11 @@ int mp3dec_load_cb(mp3dec_t *dec, mp3dec_io_t *io, uint8_t *buf, size_t buf_size
                 filled -= consumed;
                 consumed = 0;
                 readed = io->read(buf + filled, buf_size - filled, io->read_data);
+                if (readed > (buf_size - filled))
+                {
+                    ret = MP3D_E_IOERROR;
+                    break;
+                }
                 if (readed != (buf_size - filled))
                     eof = 1;
                 filled += readed;
@@ -622,16 +627,35 @@ int mp3dec_iterate_cb(mp3dec_io_t *io, uint8_t *buf, size_t buf_size, MP3D_ITERA
             return MP3D_E_IOERROR;
         filled += readed;
     }
+    if (filled < buf_size)
+        eof = 1;
     if (filled < MINIMP3_BUF_SIZE)
         mp3dec_skip_id3v1(buf, &filled);
     do
     {
         int free_format_bytes = 0, frame_size = 0, ret;
-        int i = mp3d_find_frame(buf + consumed, (int)(filled - consumed), &free_format_bytes, &frame_size);
+        int i;
         const uint8_t *hdr;
+        if (!eof && filled - consumed < MINIMP3_BUF_SIZE)
+        {   /* keep minimum 10 consecutive mp3 frames (~16KB) worst case */
+            size_t nread;
+            memmove(buf, buf + consumed, filled - consumed);
+            filled -= consumed;
+            consumed = 0;
+            nread = io->read(buf + filled, buf_size - filled, io->read_data);
+            if (nread > (buf_size - filled))
+                return MP3D_E_IOERROR;
+            if (nread != (buf_size - filled))
+                eof = 1;
+            filled += nread;
+            if (eof)
+                mp3dec_skip_id3v1(buf, &filled);
+        }
+        i = mp3d_find_frame(buf + consumed, (int)(filled - consumed), &free_format_bytes, &frame_size);
         if (i && !frame_size)
         {
             consumed += i;
+            readed += i;
             continue;
         }
         if (!frame_size)
@@ -651,21 +675,6 @@ int mp3dec_iterate_cb(mp3dec_io_t *io, uint8_t *buf, size_t buf_size, MP3D_ITERA
         }
         readed += frame_size;
         consumed += i + frame_size;
-        if (!eof && filled - consumed < MINIMP3_BUF_SIZE)
-        {   /* keep minimum 10 consecutive mp3 frames (~16KB) worst case */
-            size_t readed;
-            memmove(buf, buf + consumed, filled - consumed);
-            filled -= consumed;
-            consumed = 0;
-            readed = io->read(buf + filled, buf_size - filled, io->read_data);
-            if (readed > (buf_size - filled))
-                return MP3D_E_IOERROR;
-            if (readed != (buf_size - filled))
-                eof = 1;
-            filled += readed;
-            if (eof)
-                mp3dec_skip_id3v1(buf, &filled);
-        }
     } while (1);
     return 0;
 }
@@ -742,7 +751,12 @@ int mp3dec_ex_open_buf(mp3dec_ex_t *dec, const uint8_t *buf, size_t buf_size, in
     mp3dec_init(&dec->mp3d);
     ret = mp3dec_iterate_buf(dec->file.buffer, dec->file.size, mp3dec_load_index, dec);
     if (ret && MP3D_E_USER != ret)
+    {
+        if (dec->index.frames)
+            MINIMP3_FREE(dec->index.frames);
+        memset(&dec->index, 0, sizeof(dec->index));
         return ret;
+    }
     mp3dec_init(&dec->mp3d);
     dec->buffer_samples = 0;
     dec->indexes_built = !(dec->vbr_tag_found || (flags & MP3D_DO_NOT_SCAN));
@@ -794,17 +808,18 @@ int mp3dec_ex_seek(mp3dec_ex_t *dec, uint64_t position)
     if (dec->samples && position > dec->samples)
         position = dec->samples;
     dec->cur_sample = position;
+    if (0 == position)
+    {   /* optimize seek to zero, no index needed */
+seek_zero:
+        dec->cur_sample = 0;
+        dec->offset  = dec->start_offset;
+        dec->to_skip = dec->start_delay;
+        goto do_exit;
+    }
     if (position > (UINT64_MAX - (uint64_t)dec->start_delay))
         position = UINT64_MAX;
     else
         position += dec->start_delay;
-    if (0 == position)
-    {   /* optimize seek to zero, no index needed */
-seek_zero:
-        dec->offset  = dec->start_offset;
-        dec->to_skip = 0;
-        goto do_exit;
-    }
     if (!dec->indexes_built)
     {   /* no index created yet (vbr tag used to calculate track length or MP3D_DO_NOT_SCAN open flag used) */
         dec->indexes_built = 1;
@@ -826,7 +841,17 @@ seek_zero:
         }
         for (i = 0; i < dec->index.num_frames; i++)
             dec->index.frames[i].offset += dec->start_offset;
-        dec->samples = dec->detected_samples;
+        if (dec->detected_samples)
+            dec->samples = dec->detected_samples;
+        if (dec->samples && dec->cur_sample > dec->samples)
+        {
+            dec->cur_sample = dec->samples;
+            position = dec->samples;
+            if (position > (UINT64_MAX - (uint64_t)dec->start_delay))
+                position = UINT64_MAX;
+            else
+                position += dec->start_delay;
+        }
     }
     if (!dec->index.frames)
         goto seek_zero; /* no frames in file - seek to zero */
@@ -844,7 +869,7 @@ seek_zero:
         int to_fill_bytes = 511;
         int skip_frames = MINIMP3_PREDECODE_FRAMES
 #ifdef MINIMP3_SEEK_IDX_LINEAR_SEARCH
-         + ((dec->index.frames[i].sample == position) ? 0 : 1)
+         + ((i < dec->index.num_frames && dec->index.frames[i].sample == position) ? 0 : 1)
 #endif
         ;
         i -= MINIMP3_MIN(i, (size_t)skip_frames);
@@ -973,6 +998,7 @@ size_t mp3dec_ex_read_frame(mp3dec_ex_t *dec, mp3d_sample_t **buf, mp3dec_frame_
             dec_buf = dec->file.buffer + dec->input_consumed;
             if (!(dec->input_filled - dec->input_consumed))
                 return 0;
+            memset(frame_info, 0, sizeof(*frame_info));
             dec->buffer_samples = mp3dec_decode_frame(&dec->mp3d, dec_buf, (int)(dec->input_filled - dec->input_consumed), dec->buffer, frame_info);
             dec->input_consumed += frame_info->frame_bytes;
         } else
@@ -984,9 +1010,17 @@ size_t mp3dec_ex_read_frame(mp3dec_ex_t *dec, mp3d_sample_t **buf, mp3dec_frame_
             buf_size = end_offset - dec->offset;
             if (!buf_size)
                 return 0;
+            memset(frame_info, 0, sizeof(*frame_info));
             dec->buffer_samples = mp3dec_decode_frame(&dec->mp3d, dec_buf, (int)MINIMP3_MIN(buf_size, (uint64_t)INT_MAX), dec->buffer, frame_info);
         }
         dec->buffer_consumed = 0;
+        if (!frame_info->hz)
+        {
+            dec->offset += frame_info->frame_bytes;
+            if (!frame_info->frame_bytes)
+                return 0;
+            continue;
+        }
         if (dec->info.hz != frame_info->hz || dec->info.layer != frame_info->layer)
         {
 return_e_decode:
@@ -1013,7 +1047,7 @@ return_e_decode:
         } else if (dec->to_skip > 0)
         {   /* In mp3 decoding not always can start decode from any frame because of bit reservoir,
                count skip samples for such frames */
-            int frame_samples = hdr_frame_samples(dec_buf)*frame_info->channels;
+            int frame_samples = hdr_frame_samples(dec_buf + frame_info->frame_offset)*frame_info->channels;
             dec->to_skip -= MINIMP3_MIN(frame_samples, dec->to_skip);
         }
         dec->offset += frame_info->frame_bytes;
@@ -1076,12 +1110,21 @@ int mp3dec_ex_open_cb(mp3dec_ex_t *dec, mp3dec_io_t *io, int flags)
     dec->io = io;
     mp3dec_init(&dec->mp3d);
     if (io->seek(0, io->seek_data))
+    {
+        mp3dec_ex_close(dec);
         return MP3D_E_IOERROR;
+    }
     ret = mp3dec_iterate_cb(io, (uint8_t *)dec->file.buffer, dec->file.size, mp3dec_load_index, dec);
     if (ret && MP3D_E_USER != ret)
+    {
+        mp3dec_ex_close(dec);
         return ret;
+    }
     if (dec->io->seek(dec->start_offset, dec->io->seek_data))
+    {
+        mp3dec_ex_close(dec);
         return MP3D_E_IOERROR;
+    }
     mp3dec_init(&dec->mp3d);
     dec->buffer_samples = 0;
     dec->indexes_built = !(dec->vbr_tag_found || (flags & MP3D_DO_NOT_SCAN));

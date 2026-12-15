@@ -1014,11 +1014,13 @@ Blit_RGB888_index8(SDL_BlitInfo * info)
             /* *INDENT-OFF* */
             DUFFS_LOOP(
                 RGB888_RGB332(*dst++, *src);
+                ++src;
             , width);
             /* *INDENT-ON* */
 #else
             for (c = width / 4; c; --c) {
                 /* Pack RGB into 8bit pixel */
+                RGB888_RGB332(*dst++, *src);
                 ++src;
                 RGB888_RGB332(*dst++, *src);
                 ++src;
@@ -1124,11 +1126,13 @@ Blit_RGB101010_index8(SDL_BlitInfo * info)
             /* *INDENT-OFF* */
             DUFFS_LOOP(
                 RGB101010_RGB332(*dst++, *src);
+                ++src;
             , width);
             /* *INDENT-ON* */
 #else
             for (c = width / 4; c; --c) {
                 /* Pack RGB into 8bit pixel */
+                RGB101010_RGB332(*dst++, *src);
                 ++src;
                 RGB101010_RGB332(*dst++, *src);
                 ++src;
